@@ -1,7 +1,4 @@
 ---
-# Grafana version
-grafana_version: "stable"
-
 # Network configuration
 grafana_http_port: 3200
 grafana_domain: grafana.nas.local

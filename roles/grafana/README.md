@@ -185,6 +185,8 @@ space, not per-dataset usage, so the pool metric is authoritative.
 - **Arch Linux:** Installs from the `extra` repository
 - **Debian/Ubuntu:** Installs from official Grafana APT repository
 
+The package is not pinned: the role installs it when missing, upgrades come from the package manager (`sys_autoupdate`) and restart Grafana. To hold the version, add `grafana` to `sys_autoupdate_ignore_packages`.
+
 ## Troubleshooting
 
 ### Grafana won't start

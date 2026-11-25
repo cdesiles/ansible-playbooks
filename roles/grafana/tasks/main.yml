@@ -49,7 +49,7 @@
 
 - name: Install Grafana package (Debian/Ubuntu)
   ansible.builtin.apt:
-    name: "{{ grafana_package }}={{ grafana_version }}"
+    name: "{{ grafana_package }}"
     state: present
     update_cache: true
   when: ansible_facts['os_family'] == 'Debian'
