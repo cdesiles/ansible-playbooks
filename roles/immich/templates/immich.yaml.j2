@@ -54,7 +54,11 @@ spec:
         httpGet:
           path: /api/server/ping
           port: 2283
-        initialDelaySeconds: 60
+        # Immich v4 rebuilds clip_index/face_index on first start after an
+        # upgrade; the API only listens once that finishes. podman kube play
+        # has no startupProbe, so give the rebuild time instead of restarting
+        # mid-reindex (which starts it over).
+        initialDelaySeconds: 7200
         periodSeconds: 30
         timeoutSeconds: 10
         failureThreshold: 3
