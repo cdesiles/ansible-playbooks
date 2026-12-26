@@ -1,4 +1,18 @@
 ---
+- name: Validate ntfy settings are set
+  ansible.builtin.assert:
+    that:
+      - uptime_kuma_ntfy_token is defined
+      - uptime_kuma_ntfy_token | length >= 12
+      - uptime_kuma_ntfy_server | length > 0
+      - uptime_kuma_ntfy_topic | length > 0
+    fail_msg: |
+      uptime_kuma_ntfy_token is required when uptime_kuma_ntfy_enabled is true.
+      Create an ntfy access token with write access to the topic (see
+      roles/ntfy/README.md) and set it in the inventory vault.
+    success_msg: "ntfy settings validated"
+  when: uptime_kuma_ntfy_enabled
+
 - name: Create uptime-kuma project directory
   ansible.builtin.file:
     path: "{{ podman_projects_dir | default('/opt/podman') }}/uptime-kuma"
@@ -80,6 +94,52 @@
     scope: user
   become: false
   become_user: "{{ ansible_user }}"
+
+# The DB is owned by the container user, so the script runs inside the
+# container; both files sit in the mounted data dir and are excluded from backups.
+- name: Deploy Uptime Kuma provisioning script
+  ansible.builtin.copy:
+    src: provision.py
+    dest: "{{ uptime_kuma_data_dir }}/provision.py"
+    owner: "{{ ansible_user }}"
+    group: "{{ ansible_user }}"
+    mode: "0644"
+
+- name: Render Uptime Kuma desired state
+  ansible.builtin.copy:
+    content: >-
+      {{
+        {
+          'prune': uptime_kuma_prune_monitors | bool,
+          'monitors': uptime_kuma_monitors,
+          'notification': (
+            {
+              'name': uptime_kuma_ntfy_name,
+              'server': uptime_kuma_ntfy_server,
+              'topic': uptime_kuma_ntfy_topic,
+              'token': uptime_kuma_ntfy_token | default(''),
+              'priority': uptime_kuma_ntfy_priority,
+              'priority_down': uptime_kuma_ntfy_priority_down,
+            } if uptime_kuma_ntfy_enabled else none
+          ),
+        } | to_nice_json
+      }}
+    dest: "{{ uptime_kuma_data_dir }}/provision.json"
+    owner: "{{ ansible_user }}"
+    group: "{{ ansible_user }}"
+    mode: "0600"
+  no_log: true
+
+- name: Apply Uptime Kuma monitors and notifications
+  ansible.builtin.command:
+    cmd: >-
+      podman exec uptime-kuma python3 /app/data/provision.py
+      --db /app/data/kuma.db --config /app/data/provision.json
+  register: uptime_kuma_provision
+  changed_when: "(uptime_kuma_provision.stdout | from_json).changed"
+  become: false
+  become_user: "{{ ansible_user }}"
+  notify: Restart uptime-kuma
 
 - name: Provision TLS certificate for uptime-kuma
   ansible.builtin.include_tasks: "{{ role_path }}/../nginx/tasks/certbot.yml"

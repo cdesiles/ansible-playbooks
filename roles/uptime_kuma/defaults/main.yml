@@ -16,8 +16,30 @@ uptime_kuma_backup_paths:
   - "{{ uptime_kuma_data_dir }}"
 uptime_kuma_backup_exclude:
   - "{{ uptime_kuma_data_dir }}/kuma.db*"
+  - "{{ uptime_kuma_data_dir }}/provision.py"
+  - "{{ uptime_kuma_data_dir }}/provision.json"
 uptime_kuma_backup_sqlite:
   - "{{ uptime_kuma_data_dir }}/kuma.db"
+
+# Monitors managed in the SQLite DB (see files/provision.py). Each entry takes
+# name and url, plus optional type, interval, retry_interval, resend_interval,
+# maxretries, active, accepted_statuscodes, expiry_notification, ignore_tls,
+# upside_down, description, method, timeout.
+uptime_kuma_monitors: []
+
+# Delete monitors not listed in uptime_kuma_monitors. Off by default so a
+# targeted run without the inventory list cannot wipe existing monitors.
+uptime_kuma_prune_monitors: false
+
+# ntfy notification attached to every monitor (including undeclared ones).
+# Requires an ntfy access token with write access to the topic.
+uptime_kuma_ntfy_enabled: false
+uptime_kuma_ntfy_name: ntfy
+uptime_kuma_ntfy_server: https://ntfy.sh
+uptime_kuma_ntfy_topic: uptime-alerts
+# uptime_kuma_ntfy_token: ""  # Intentionally undefined - required when enabled
+uptime_kuma_ntfy_priority: 5
+uptime_kuma_ntfy_priority_down: 5
 
 # Network configuration
 uptime_kuma_port: 3300

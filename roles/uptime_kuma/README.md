@@ -25,49 +25,23 @@ Variables: [defaults/main.yml](defaults/main.yml)
 ## First-Time Setup
 
 1. Access the web UI: `https://uptime.nas.local` (if nginx enabled) or `http://localhost:{{ uptime_kuma_port }}`
-2. Create admin account on first visit
-3. No default credentials - account is created during initial setup
+2. Create the admin account on first visit (the role needs an active user to own monitors).
+3. If ntfy notifications are enabled, create a dedicated ntfy user + access token once (see [ntfy](../ntfy/README.md)); the role only deploys it as a notification channel, it does not manage ntfy users:
 
-## Usage
+```bash
+podman exec ntfy ntfy user add uptime-kuma
+podman exec ntfy ntfy access uptime-kuma sys-alerts write-only
+podman exec ntfy ntfy token add uptime-kuma   # put the tk_… in the vault
+```
 
-### Adding Monitors
+## Configuration as Code
 
-Web UI → Add New Monitor:
+Monitors and the ntfy notification channel are declared in the inventory and applied by `roles/uptime_kuma/files/provision.py` into `kuma.db` (then the service restarts if anything changed). The desired state lives in `defaults/main.yml`: `uptime_kuma_monitors`, `uptime_kuma_ntfy_*`, `uptime_kuma_prune_monitors`.
 
-- **Monitor Type:** HTTP(s), TCP Port, Ping, DNS, etc.
-- **Friendly Name:** Display name
-- **URL/Host:** Target to monitor
-- **Heartbeat Interval:** Check frequency (seconds)
-- **Retries:** Before marking as down
-- **Notifications:** Select notification endpoints
-
-### Notification Endpoints
-
-Web UI → Settings → Notifications:
-
-- Email (SMTP)
-- Discord, Slack, Telegram
-- ntfy (recommended for local notifications)
-- Webhooks
-- 50+ integrations available
-
-### Status Pages
-
-Create public or password-protected status pages showing monitor health.
-
-Web UI → Status Pages → New Status Page
-
-## Integration with ntfy
-
-If you deployed the `ntfy` role:
-
-1. Settings → Notifications → Add
-2. Type: ntfy
-3. ntfy Server URL: `https://ntfy.jokester.fr`
-4. Topic: `uptime-alerts`
-5. Username: `admin`
-6. Password: Your ntfy admin password
-7. Test notification
+- Every monitor gets the ntfy notification attached; undeclared monitors are deleted only when `uptime_kuma_prune_monitors: true`.
+- Status pages, tags and maintenance windows are not provisioned.
+- The provisioning script writes directly to the SQLite DB and matches the Kuma 2.5.8 schema; upgrade Kuma deliberately and re-run the role.
+- `provision.py` and `provision.json` live in the data dir and are excluded from backups.
 
 ## File Locations
 
