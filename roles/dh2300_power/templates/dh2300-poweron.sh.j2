@@ -1,0 +1,36 @@
+#!/usr/bin/env bash
+#
+# Managed by Ansible (roles/dh2300_power). Do not edit on the host.
+#
+# Re-assert the MCU "power on when AC is applied" mode. The MCU stores the
+# value in NVRAM; a UGOS fallback (power_boot=false in /etc/power.conf) can
+# revert it, which would leave the box waiting for a button press after an
+# outage.
+set -euo pipefail
+
+STARTUP="{{ dh2300_power_startup_path }}"
+
+log() {
+    echo "[dh2300-poweron] $*"
+}
+
+if [[ ! -e "$STARTUP" ]]; then
+    log "ERROR: $STARTUP is missing"
+    exit 1
+fi
+
+current="$(cat "$STARTUP")"
+if [[ "$current" == "power on" ]]; then
+    log "MCU startup mode already 'power on'"
+    exit 0
+fi
+
+log "MCU startup mode is '$current', writing 'power on'"
+echo on > "$STARTUP"
+
+if [[ "$(cat "$STARTUP")" != "power on" ]]; then
+    log "ERROR: write did not stick, $STARTUP still reads '$(cat "$STARTUP")'"
+    exit 1
+fi
+
+log "MCU startup mode set to 'power on'"

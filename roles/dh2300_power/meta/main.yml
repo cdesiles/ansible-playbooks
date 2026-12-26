@@ -1,0 +1,5 @@
+---
+# No meta dependencies: the WireGuard tunnel, ZFS module/pool and sync unit are
+# deployed by their own roles/bootstrap and ordered in the playbook. This role
+# only references zfs-pull.service at run time.
+dependencies: []

@@ -1,0 +1,8 @@
+---
+# The cycle needs curl (NTFY and the Uptime Kuma push), smartmontools
+# (`smartctl -H -A`) and util-linux for `flock`. The ZFS sync itself needs
+# zpool/zfs (installed by the bootstrap) and ssh (openssh-client).
+dh2300_power_packages:
+  - curl
+  - smartmontools
+  - util-linux

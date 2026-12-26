@@ -1,0 +1,15 @@
+[Unit]
+Description=Arm the DH2300 RTC wake alarm
+ConditionPathExists={{ dh2300_power_wakealarm_path }}
+# No time-sync.target dependency: at boot the kernel has already read the RTC,
+# and waiting for a network time sync could delay the wake window. The script
+# refuses to arm an alarm if the clock is still at the epoch.
+
+[Service]
+Type=oneshot
+# No RemainAfterExit: the 14:05 timer re-runs this service to re-arm a host
+# that was left on, which systemd would skip if the unit stayed active.
+ExecStart={{ dh2300_power_wakealarm_script }}
+
+[Install]
+WantedBy=multi-user.target

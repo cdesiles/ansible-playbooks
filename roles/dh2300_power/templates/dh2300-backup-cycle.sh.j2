@@ -1,0 +1,441 @@
+#!/usr/bin/env bash
+#
+# Managed by Ansible (roles/dh2300_power). Do not edit on the host.
+#
+# One power-cycle: guard -> zpool import -> ZFS sync -> SMART -> re-arm -> poweroff.
+#
+# The host boots at 14:00 (RTC) or on AC restore. This script is started by
+# dh2300-backup.service at boot and by dh2300-backup.timer at 14:05 (for a
+# host left on). The 20 h stamp makes the two paths safe to race.
+#
+# Failure policy: alert, re-arm tomorrow, stay on for a bounded debugging
+# window, then power off. Never retry in a loop. Stopping this service during
+# the window cancels the poweroff and leaves the host on.
+set -Eeuo pipefail
+
+HOSTNAME_SHORT="{{ ansible_facts['hostname'] }}"
+STATE_DIR="{{ dh2300_power_state_dir }}"
+STAMP="{{ dh2300_power_last_success_file }}"
+LOCK_FILE="/run/dh2300-backup-cycle.lock"
+ZPOOL="{{ dh2300_power_zpool }}"
+ZPOOL_WAIT_SECONDS={{ dh2300_power_zpool_wait_seconds | int }}
+SYNC_UNIT="{{ dh2300_power_sync_unit }}"
+MIN_INTERVAL_HOURS={{ dh2300_power_min_interval_hours | int }}
+GRACE_MINUTES={{ dh2300_power_failure_grace_minutes | int }}
+SHUTDOWN_GRACE_SECONDS={{ dh2300_power_shutdown_grace_seconds | int }}
+SMART_DEVICE="{{ dh2300_power_smart_device }}"
+SMART_TEMP_MAX={{ dh2300_power_smart_temp_max | int }}
+WAKEALARM="{{ dh2300_power_wakealarm_script }}"
+NOTIFY_SUCCESS="{{ dh2300_power_notify_success | bool | lower }}"
+KUMA_PUSH_URL="{{ dh2300_power_uptime_kuma_push_url }}"
+STAY_HOST="{{ dh2300_power_stay_check_host }}"
+STAY_USER="{{ dh2300_power_stay_check_user }}"
+STAY_KEY="{{ dh2300_power_stay_check_key }}"
+STAY_KNOWN_HOSTS="{{ dh2300_power_stay_check_known_hosts }}"
+STAY_TIMEOUT={{ dh2300_power_stay_check_timeout | int }}
+{% if dh2300_power_ntfy_enabled | bool %}
+NTFY_ENABLED=true
+NTFY_SERVER="{{ dh2300_power_ntfy_server }}"
+NTFY_TOPIC="{{ dh2300_power_ntfy_topic }}"
+NTFY_TOKEN="{{ dh2300_power_ntfy_token }}"
+{% else %}
+NTFY_ENABLED=false
+NTFY_SERVER=""
+NTFY_TOPIC=""
+NTFY_TOKEN=""
+{% endif %}
+
+{% raw %}
+SMART_BEFORE=""
+SMART_AFTER=""
+SMART_ALERTS=()
+SMART_RC=0
+
+log() {
+    echo "[$(date '+%Y-%m-%d %H:%M:%S')] $*"
+}
+
+notify() {
+    local title="$1" message="$2" tags="$3" priority="${4:-default}"
+
+    [[ "$NTFY_ENABLED" == "true" ]] || return 0
+    [[ -n "$NTFY_TOPIC" ]] || return 0
+
+    local -a auth_args=()
+    if [[ -n "$NTFY_TOKEN" ]]; then
+        auth_args=(-H "Authorization: Bearer $NTFY_TOKEN")
+    fi
+
+    curl -sS --max-time 10 \
+        ${auth_args[@]+"${auth_args[@]}"} \
+        -H "Title: $title" \
+        -H "Tags: $tags" \
+        -H "Priority: $priority" \
+        -d "$message" \
+        "${NTFY_SERVER%/}/$NTFY_TOPIC" >/dev/null \
+        || log "WARNING: failed to send NTFY notification"
+}
+
+# Uptime Kuma push monitor: the dead-man's switch. Period/grace are configured
+# on the Kuma monitor (25 h / generous grace); the cycle pushes once per run.
+push_heartbeat() {
+    local status="$1" message="$2"
+
+    [[ -n "$KUMA_PUSH_URL" ]] || return 0
+
+    curl -fsS --max-time 10 --get \
+        --data-urlencode "status=$status" \
+        --data-urlencode "msg=$message" \
+        "$KUMA_PUSH_URL" >/dev/null \
+        || log "WARNING: failed to push the Uptime Kuma heartbeat"
+}
+
+# Re-arm tomorrow before any poweroff. If this fails, stay on: powering off
+# without an alarm leaves a box nobody can reach until someone drives to it.
+# A host left on is still recovered by the daily re-arm timer.
+rearm_tomorrow() {
+    if "$WAKEALARM" --tomorrow; then
+        return 0
+    fi
+
+    log "ERROR: could not re-arm tomorrow's RTC alarm; refusing to power off"
+    notify \
+        "$HOSTNAME_SHORT: RTC re-arm FAILED" \
+        "The RTC alarm could not be armed for tomorrow. The host is staying on. Check: journalctl -u dh2300-backup.service and dh2300-wakealarm." \
+        "rotating_light" \
+        "urgent"
+    return 1
+}
+
+poweroff_host() {
+    if (( SHUTDOWN_GRACE_SECONDS > 0 )); then
+        log "Waiting ${SHUTDOWN_GRACE_SECONDS}s before poweroff (stop dh2300-backup.service to cancel)"
+        sleep "$SHUTDOWN_GRACE_SECONDS"
+    fi
+    log "Powering off"
+    sync
+    if ! systemctl poweroff --no-block; then
+        log "ERROR: systemctl poweroff failed; host stays on"
+        notify \
+            "$HOSTNAME_SHORT: Poweroff FAILED" \
+            "The cycle completed but systemctl poweroff failed. The host is still on." \
+            "rotating_light" \
+            "urgent"
+        return 1
+    fi
+}
+
+stamp_age_seconds() {
+    local mtime
+    mtime="$(stat -c %Y "$STAMP" 2>/dev/null || echo 0)"
+    echo $(( $(date +%s) - mtime ))
+}
+
+has_recent_success() {
+    [[ -f "$STAMP" ]] || return 1
+
+    local age
+    age="$(stamp_age_seconds)"
+    # A negative age means the stamp is in the future (clock correction). Treat
+    # it as recent: a duplicate run is worse than a late one.
+    (( age < MIN_INTERVAL_HOURS * 3600 ))
+}
+
+# Ask the source whether the stay-booted flag is present. Returns 0 = present,
+# 1 = absent, 2 = check failed. The forced wrapper only accepts the exact
+# `stay-booted` command, so no remote shell is involved.
+check_stay_flag() {
+    local rc=0
+    ssh \
+        -i "$STAY_KEY" \
+        -o IdentitiesOnly=yes \
+        -o BatchMode=yes \
+        -o ConnectTimeout="$STAY_TIMEOUT" \
+        -o StrictHostKeyChecking=accept-new \
+        -o UserKnownHostsFile="$STAY_KNOWN_HOSTS" \
+        -T \
+        "$STAY_USER@$STAY_HOST" "stay-booted" \
+        </dev/null >/dev/null || rc=$?
+
+    case "$rc" in
+        0) return 0 ;;
+        1) return 1 ;;
+        *)
+            log "WARNING: stay-booted check failed (ssh exit $rc)"
+            return 2
+            ;;
+    esac
+}
+
+# The SATA disk appears ~25 s after ug_sataio powers the bay. The sync script
+# imports the pool itself, but the cycle waits here too so the SMART check and
+# the sync both see a ready pool.
+wait_for_pool() {
+    local waited=0 status
+
+    while (( waited <= ZPOOL_WAIT_SECONDS )); do
+        if zpool list -H -o name "$ZPOOL" >/dev/null 2>&1; then
+            status="$(zpool status -x "$ZPOOL" 2>&1 || true)"
+            if [[ "$status" == *"is healthy"* ]]; then
+                zfs mount -a 2>/dev/null || true
+                return 0
+            fi
+            log "ERROR: zpool $ZPOOL is not healthy: $status"
+            return 1
+        fi
+        zpool import -f "$ZPOOL" 2>/dev/null || true
+        sleep 5
+        waited=$((waited + 5))
+    done
+
+    log "ERROR: zpool $ZPOOL did not import within ${ZPOOL_WAIT_SECONDS}s"
+    return 1
+}
+
+smart_snapshot() {
+    local phase="$1" out rc=0 health temp realloc pending summary
+
+    out="$(smartctl -H -A "$SMART_DEVICE" 2>&1)" || rc=$?
+    SMART_RC="$rc"
+
+    health="$(sed -n 's/.*SMART overall-health self-assessment test result: *//p' <<<"$out")"
+    realloc="$(awk -v attr="Reallocated_Sector_Ct" '$2 == attr { print $10; exit }' <<<"$out")"
+    pending="$(awk -v attr="Current_Pending_Sector" '$2 == attr { print $10; exit }' <<<"$out")"
+    temp="$(awk -v attr="Temperature_Celsius" '$2 == attr { print $10; exit }' <<<"$out")"
+    if [[ -z "$temp" ]]; then
+        temp="$(awk -v attr="Airflow_Temperature_Cel" '$2 == attr { print $10; exit }' <<<"$out")"
+    fi
+
+    # RAW_VALUE can carry a parenthesised history: keep the numeric prefix.
+    temp="${temp%%[!0-9]*}"
+    realloc="${realloc%%[!0-9]*}"
+    pending="${pending%%[!0-9]*}"
+
+    summary="health=${health:-unknown} temp=${temp:-?}C realloc=${realloc:-?} pending=${pending:-?} smartctl_rc=$rc"
+    if [[ "$phase" == "before" ]]; then
+        SMART_BEFORE="$summary"
+    else
+        SMART_AFTER="$summary"
+    fi
+
+    log "SMART $phase: $summary"
+
+    if [[ -n "$health" && "$health" != "PASSED" ]]; then
+        SMART_ALERTS+=("$phase: overall health is '$health'")
+    fi
+    if [[ "$temp" =~ ^[0-9]+$ ]] && (( temp > SMART_TEMP_MAX )); then
+        SMART_ALERTS+=("$phase: temperature ${temp}C exceeds ${SMART_TEMP_MAX}C")
+    fi
+    if [[ "$realloc" =~ ^[0-9]+$ ]] && (( realloc > 0 )); then
+        SMART_ALERTS+=("$phase: ${realloc} reallocated sector(s)")
+    fi
+    if [[ "$pending" =~ ^[0-9]+$ ]] && (( pending > 0 )); then
+        SMART_ALERTS+=("$phase: ${pending} pending sector(s)")
+    fi
+    if (( rc & 2 )); then
+        SMART_ALERTS+=("$phase: smartctl cannot open ${SMART_DEVICE}")
+    fi
+    if (( rc & 4 )); then
+        SMART_ALERTS+=("$phase: smartctl command failed or device lacks SMART")
+    fi
+    if (( rc & 8 )); then
+        SMART_ALERTS+=("$phase: disk is failing now (SMART status)")
+    fi
+    if (( rc & 16 )); then
+        SMART_ALERTS+=("$phase: prefail attribute at or below threshold")
+    fi
+    if (( rc & 32 )); then
+        SMART_ALERTS+=("$phase: attribute exceeded threshold in the past")
+    fi
+}
+
+smart_report() {
+    (( ${#SMART_ALERTS[@]} > 0 )) || return 0
+
+    local alerts
+    alerts="$(printf '  - %s\n' "${SMART_ALERTS[@]}")"
+
+    notify \
+        "$HOSTNAME_SHORT: SMART warning" \
+        "before: ${SMART_BEFORE:-not checked}
+after:  ${SMART_AFTER:-not checked}
+
+${alerts}" \
+        "warning,minidisc" \
+        "high"
+}
+
+on_error() {
+    local line="$1"
+    log "ERROR: cycle aborted at line $line"
+
+    notify \
+        "$HOSTNAME_SHORT: Backup cycle CRASHED" \
+        "The cycle aborted at line $line. The host is staying on. Check: journalctl -u dh2300-backup.service" \
+        "x" \
+        "urgent"
+
+    # Keep tomorrow's wake armed even if the crash happened before the normal
+    # re-arm point.
+    "$WAKEALARM" --tomorrow 2>/dev/null || true
+}
+
+trap 'on_error $LINENO' ERR
+
+main() {
+    local started_epoch age duration sync_rc=0 success=false reason="" stay_rc=0
+
+    started_epoch="$(date +%s)"
+
+    exec 9>"$LOCK_FILE"
+    if ! flock -n 9; then
+        log "Another backup cycle is already running, exiting"
+        exit 0
+    fi
+
+    mkdir -p "$STATE_DIR"
+
+    log "=== Backup cycle start on $HOSTNAME_SHORT ==="
+
+    if has_recent_success; then
+        age="$(stamp_age_seconds)"
+        log "Last success was $((age / 3600))h ago (< ${MIN_INTERVAL_HOURS}h), skipping the backup"
+        push_heartbeat "up" "skipped: success less than ${MIN_INTERVAL_HOURS}h ago"
+        rearm_tomorrow || exit 1
+
+        stay_rc=0
+        check_stay_flag || stay_rc=$?
+        if (( stay_rc == 0 )); then
+            log "Stay-booted flag present; leaving the host on"
+            exit 0
+        fi
+        if (( stay_rc == 2 )); then
+            log "WARNING: could not check stay-booted flag; following normal poweroff"
+            notify \
+                "$HOSTNAME_SHORT: Stay flag check FAILED" \
+                "The stay-booted flag could not be checked over SSH while skipping the backup. Following normal poweroff." \
+                "warning" \
+                "high"
+        fi
+
+        poweroff_host || exit 1
+        exit 0
+    fi
+
+    if wait_for_pool; then
+        smart_snapshot before
+        log "Starting $SYNC_UNIT"
+        # --wait returns only when the service is done, and propagates its
+        # result. The sync unit has its own TimeoutStartSec.
+        systemctl start --wait "$SYNC_UNIT" || sync_rc=$?
+        if [[ "$sync_rc" -eq 0 ]]; then
+            success=true
+        else
+            reason="$SYNC_UNIT failed (exit $sync_rc)"
+            log "ERROR: $reason"
+        fi
+    else
+        reason="zpool $ZPOOL did not import or is not healthy"
+        log "ERROR: $reason"
+    fi
+
+    smart_snapshot after
+    smart_report
+
+    duration=$(( $(date +%s) - started_epoch ))
+
+    if [[ "$success" == "true" ]]; then
+        date --iso-8601=seconds > "$STAMP.tmp"
+        chmod 0644 "$STAMP.tmp"
+        mv "$STAMP.tmp" "$STAMP"
+        log "Backup succeeded in ${duration}s, stamp written to $STAMP"
+
+        push_heartbeat "up" "backup ok in ${duration}s"
+        rearm_tomorrow || exit 1
+
+        stay_rc=0
+        check_stay_flag || stay_rc=$?
+        if (( stay_rc == 0 )); then
+            log "Stay-booted flag present; leaving the host on"
+            if [[ "$NOTIFY_SUCCESS" == "true" ]]; then
+                notify \
+                    "$HOSTNAME_SHORT: Backup OK, staying on" \
+                    "ZFS sync '$SYNC_UNIT' succeeded in ${duration}s. Stay-booted flag is present; the host stays on instead of powering off." \
+                    "white_check_mark" \
+                    "low"
+            fi
+            exit 0
+        fi
+
+        if (( stay_rc == 2 )); then
+            log "WARNING: could not check stay-booted flag; following normal poweroff"
+            notify \
+                "$HOSTNAME_SHORT: Stay flag check FAILED" \
+                "ZFS sync '$SYNC_UNIT' succeeded in ${duration}s, but the stay-booted flag could not be checked over SSH. Following normal poweroff." \
+                "warning" \
+                "high"
+        fi
+
+        if [[ "$NOTIFY_SUCCESS" == "true" ]]; then
+            notify \
+                "$HOSTNAME_SHORT: Backup cycle OK" \
+                "ZFS sync '$SYNC_UNIT' succeeded in ${duration}s. Re-arming and powering off." \
+                "white_check_mark" \
+                "low"
+        fi
+
+        poweroff_host || exit 1
+        exit 0
+    fi
+
+    # Failure. The sync unit's journal has the dataset-level error; this
+    # message adds the cycle decision and the way to cancel the poweroff.
+    stay_rc=0
+    check_stay_flag || stay_rc=$?
+
+    push_heartbeat "down" "backup cycle failed"
+
+    if (( stay_rc == 0 )); then
+        log "Stay-booted flag present; leaving the host on instead of entering the failure grace"
+        notify \
+            "$HOSTNAME_SHORT: Backup cycle FAILED - staying on" \
+            "$reason
+
+Stay-booted flag is present; the host stays on and will not power off automatically.
+Power off manually when the intervention is complete.
+Details: journalctl -u $SYNC_UNIT" \
+            "x" \
+            "urgent"
+        rearm_tomorrow || exit 1
+        exit 0
+    fi
+
+    if (( stay_rc == 2 )); then
+        log "WARNING: could not check stay-booted flag; following normal failure policy"
+    fi
+
+    notify \
+        "$HOSTNAME_SHORT: Backup cycle FAILED" \
+        "$reason
+
+Host stays on for ${GRACE_MINUTES} min for remote debugging, then powers off.
+Cancel the poweroff with: systemctl stop dh2300-backup.service
+Next attempt: tomorrow's scheduled wake.
+Details: journalctl -u $SYNC_UNIT" \
+        "x" \
+        "urgent"
+
+    # Arm tomorrow before the grace window: stopping the service to debug must
+    # not lose the next wake.
+    rearm_tomorrow || exit 1
+
+    if (( GRACE_MINUTES > 0 )); then
+        log "Failure grace: staying on for ${GRACE_MINUTES} min (stop dh2300-backup.service to cancel)"
+        sleep $(( GRACE_MINUTES * 60 ))
+    fi
+
+    poweroff_host || exit 1
+}
+
+main "$@"
+{% endraw %}

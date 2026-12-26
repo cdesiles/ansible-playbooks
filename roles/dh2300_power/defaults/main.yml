@@ -1,0 +1,97 @@
+---
+# Power-cycle role for the UGREEN DH2300 (RK3576, HC32F005 MCU).
+#
+# The host is off most of the day. One daily cycle:
+#   14:00 RTC wake (or AC restore) -> WireGuard -> ZFS send/receive -> poweroff.
+#
+# See README.md for the hardware model, the failure policy and the operator
+# runbook. This role only targets the DH2300: it writes /proc/it86/startup and
+# an RTC wakealarm, neither of which exists on a generic Linux host.
+
+# ---------------------------------------------------------------------------
+# RTC wake
+# ---------------------------------------------------------------------------
+# Local time (the host timezone is set by the ntp_chrony role, Europe/Paris).
+# `--tomorrow` on the shutdown hook always picks the next day, so a poweroff at
+# 14:04 cannot leave an alarm in the past.
+dh2300_power_wake_time: "14:00"
+# Re-arm a host that was left on. Five minutes after the wake time, so the
+# boot-time arm and this timer agree on the same day boundary.
+dh2300_power_rearm_time: "14:05"
+
+dh2300_power_wakealarm_path: /sys/class/rtc/rtc0/wakealarm
+# Wakeup source control for the hym8563. The MCU logs "RTC WAKEON ENABLE" when
+# this is set; without it the alarm fires but the board stays off.
+dh2300_power_rtc_wakeup_path: /sys/class/rtc/rtc0/device/power/wakeup
+dh2300_power_wakealarm_script: /usr/local/sbin/dh2300-wakealarm
+
+# ---------------------------------------------------------------------------
+# MCU power mode (AC restore)
+# ---------------------------------------------------------------------------
+# `/proc/it86/startup` is `power off` (wait for the button) or `power on`
+# (boot when AC is applied). The MCU stores the value in NVRAM.
+dh2300_power_startup_path: /proc/it86/startup
+dh2300_power_poweron_script: /usr/local/sbin/dh2300-poweron
+
+# ---------------------------------------------------------------------------
+# Backup cycle
+# ---------------------------------------------------------------------------
+dh2300_power_state_dir: /var/lib/dh2300-power
+dh2300_power_last_success_file: "{{ dh2300_power_state_dir }}/last-success"
+dh2300_power_cycle_script: /usr/local/sbin/dh2300-backup-cycle
+
+dh2300_power_wireguard_interface: wg0
+
+# ZFS sync unit started by the cycle. The pool is created by the one-time
+# bootstrap script; the sync service imports it after the SATA disk appears.
+dh2300_power_sync_unit: zfs-pull.service
+dh2300_power_zpool: backup
+dh2300_power_zpool_wait_seconds: 180
+
+# Remote stay-on flag checked over the restricted backup SSH key before each
+# poweroff. The source connection defaults to the ZFS pull settings; the
+# wrapper accepts only the exact `stay-booted` command.
+dh2300_power_stay_check_host: "{{ zfs_pull_source_host | default('192.168.27.1') }}"
+dh2300_power_stay_check_user: "{{ zfs_pull_source_user | default('zfsbackup') }}"
+dh2300_power_stay_check_key: "{{ zfs_pull_ssh_key_path | default('/root/.ssh/id_ecdsa_zfs_pull') }}"
+dh2300_power_stay_check_known_hosts: "{{ zfs_pull_ssh_known_hosts | default('/root/.ssh/known_hosts_zfs_pull') }}"
+dh2300_power_stay_check_timeout: 15
+
+# A boot can follow a power cut, a RTC wake at 14:00, an AC restore at any
+# hour, or a manual reboot. The stamp keeps exactly one real backup per window:
+# a resume at 09:00 after a successful 14:00 run yesterday does nothing; a
+# resume after a missed day does the run it missed.
+dh2300_power_min_interval_hours: 20
+
+# Failure policy: keep the host on for remote debugging, then power off.
+# Never retry in a loop. 0 powers off immediately. Re-arming tomorrow's alarm
+# happens before the grace window, so stopping the service to debug still
+# leaves the next wake scheduled.
+dh2300_power_failure_grace_minutes: 30
+
+# Minimum window before every poweroff (success, skip or failure), even when
+# the remote stay flag is absent or its check fails. Stop dh2300-backup.service
+# during this window to cancel the poweroff.
+dh2300_power_shutdown_grace_seconds: 30
+
+# SMART is checked before and after the run. A host that is off 23 h/day is a
+# bad fit for pull-based temperature alerting: this is the reliable path.
+dh2300_power_smart_device: /dev/sda
+dh2300_power_smart_temp_max: 55
+
+# ---------------------------------------------------------------------------
+# Notifications
+# ---------------------------------------------------------------------------
+dh2300_power_ntfy_enabled: true
+dh2300_power_ntfy_server: https://ntfy.jokester.fr
+# dh2300_power_ntfy_topic: ""  # required when notifications are enabled
+dh2300_power_ntfy_token: ""
+
+# Send a success notification from the cycle. Failure is always sent by the
+# cycle with the reason, the grace window and the poweroff decision.
+dh2300_power_notify_success: true
+
+# Uptime Kuma push heartbeat (the real dead-man's switch). Create a Push
+# monitor in Kuma with a 25 h period and a generous grace, then put its URL in
+# the vault. Empty disables the heartbeat.
+dh2300_power_uptime_kuma_push_url: ""

@@ -1,0 +1,11 @@
+[Unit]
+Description=Re-arm the DH2300 RTC wake alarm
+
+[Timer]
+# A host left on still gets tomorrow's alarm. Not Persistent: the boot service
+# already arms the alarm, so a missed timer needs no catch-up.
+OnCalendar=*-*-* {{ dh2300_power_rearm_time }}:00
+Unit=dh2300-wakealarm.service
+
+[Install]
+WantedBy=timers.target

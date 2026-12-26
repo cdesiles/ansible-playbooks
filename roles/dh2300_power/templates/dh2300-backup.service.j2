@@ -1,0 +1,26 @@
+[Unit]
+Description=DH2300 power cycle (wake, ZFS sync, power off)
+# The SATA disk appears ~25 s after ug_sataio powers the bay. The cycle waits
+# for the pool itself, so no remote-fs/NFS dependency is needed. WireGuard
+# must be up before the SSH pull starts; the sync unit has the same ordering.
+After=network-online.target wg-quick@{{ dh2300_power_wireguard_interface }}.service dh2300-wakealarm.service
+Wants=network-online.target wg-quick@{{ dh2300_power_wireguard_interface }}.service dh2300-wakealarm.service
+
+[Service]
+# The script is the long-running main process (zpool wait + ZFS sync + failure
+# grace). `exec` rather than `oneshot`: a boot-bound oneshot delays
+# multi-user.target until it exits, which would stall boot for the whole sync.
+# `exec` marks the unit started as soon as the script is running, while keeping
+# exactly one instance and no restart. The script starts
+# zfs-pull.service with `systemctl start --wait` and owns the decision
+# to power off.
+Type=exec
+ExecStart={{ dh2300_power_cycle_script }}
+Restart=no
+
+# The sync is I/O heavy; the cycle itself is mostly waiting.
+Nice=10
+IOSchedulingClass=idle
+
+[Install]
+WantedBy=multi-user.target

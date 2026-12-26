@@ -1,0 +1,238 @@
+---
+- name: Validate the wake schedule
+  ansible.builtin.assert:
+    that:
+      - dh2300_power_wake_time is match('^[0-2][0-9]:[0-5][0-9]$')
+      - dh2300_power_rearm_time is match('^[0-2][0-9]:[0-5][0-9]$')
+    fail_msg: |
+      dh2300_power_wake_time and dh2300_power_rearm_time must be HH:MM in
+      the host timezone (Europe/Paris). Got:
+        wake  = {{ dh2300_power_wake_time }}
+        rearm = {{ dh2300_power_rearm_time }}
+    quiet: true
+
+- name: Validate the backup cycle policy
+  ansible.builtin.assert:
+    that:
+      - dh2300_power_min_interval_hours | int > 0
+      - dh2300_power_failure_grace_minutes | int >= 0
+      - dh2300_power_smart_temp_max | int > 0
+      - dh2300_power_sync_unit is match('^[A-Za-z0-9_.@-]+\.service$')
+      - dh2300_power_zpool is match('^[A-Za-z0-9_.-]+$')
+    fail_msg: |
+      Invalid backup cycle policy:
+        min_interval_hours      must be > 0 (got {{ dh2300_power_min_interval_hours }})
+        failure_grace_minutes   must be >= 0 (got {{ dh2300_power_failure_grace_minutes }})
+        smart_temp_max          must be > 0 (got {{ dh2300_power_smart_temp_max }})
+        sync_unit               must be a systemd .service (got '{{ dh2300_power_sync_unit }}')
+        zpool                   must be a ZFS pool name (got '{{ dh2300_power_zpool }}')
+      See roles/dh2300_power/defaults/main.yml.
+    quiet: true
+
+- name: Validate NTFY configuration
+  ansible.builtin.assert:
+    that:
+      - dh2300_power_ntfy_topic is defined
+      - dh2300_power_ntfy_topic | length > 0
+      - dh2300_power_ntfy_server is match('^https?://')
+    fail_msg: |
+      dh2300_power_ntfy_topic is required when notifications are enabled,
+      and dh2300_power_ntfy_server must be an http(s) URL.
+      See roles/dh2300_power/defaults/main.yml.
+    quiet: true
+  when: dh2300_power_ntfy_enabled | bool
+
+- name: Validate the Uptime Kuma push URL
+  ansible.builtin.assert:
+    that:
+      - dh2300_power_uptime_kuma_push_url is match('^https?://')
+    fail_msg: >-
+      dh2300_power_uptime_kuma_push_url must be the full http(s) push URL
+      from the Uptime Kuma monitor, or empty to disable the heartbeat.
+    quiet: true
+  when: dh2300_power_uptime_kuma_push_url | length > 0
+
+- name: Check the DH2300 hardware interfaces
+  ansible.builtin.stat:
+    path: "{{ item.path }}"
+  loop:
+    - { path: "{{ dh2300_power_wakealarm_path }}", what: "RTC wakealarm" }
+    - { path: "{{ dh2300_power_startup_path }}", what: "MCU startup mode" }
+  loop_control:
+    label: "{{ item.what }}"
+  register: dh2300_power_hardware
+
+- name: Assert the DH2300 hardware interfaces are present
+  ansible.builtin.assert:
+    that:
+      - item.stat.exists
+    fail_msg: |
+      {{ item.item.what }} is missing: {{ item.item.path }}
+      This role only works on the UGREEN DH2300 (HC32F005 MCU, hym8563 RTC).
+      Deploying it elsewhere would install a poweroff cycle that cannot wake.
+    quiet: true
+  loop: "{{ dh2300_power_hardware.results }}"
+  loop_control:
+    label: "{{ item.item.what }}"
+
+- name: Install power cycle packages
+  ansible.builtin.package:
+    name: "{{ dh2300_power_packages }}"
+    state: present
+
+- name: Create the backup cycle state directory
+  ansible.builtin.file:
+    path: "{{ dh2300_power_state_dir }}"
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+
+- name: Deploy the RTC wakealarm script
+  ansible.builtin.template:
+    src: dh2300-wakealarm.sh.j2
+    dest: "{{ dh2300_power_wakealarm_script }}"
+    owner: root
+    group: root
+    mode: "0755"
+  notify: Reload systemd
+
+- name: Deploy the RTC wakealarm boot service
+  ansible.builtin.template:
+    src: dh2300-wakealarm.service.j2
+    dest: /etc/systemd/system/dh2300-wakealarm.service
+    owner: root
+    group: root
+    mode: "0644"
+  notify: Reload systemd
+
+- name: Deploy the RTC wakealarm re-arm timer
+  ansible.builtin.template:
+    src: dh2300-wakealarm.timer.j2
+    dest: /etc/systemd/system/dh2300-wakealarm.timer
+    owner: root
+    group: root
+    mode: "0644"
+  notify: Reload systemd
+
+- name: Create the system-shutdown hook directory
+  ansible.builtin.file:
+    path: /usr/lib/systemd/system-shutdown
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+
+- name: Deploy the RTC wakealarm shutdown hook
+  ansible.builtin.template:
+    src: dh2300-wakealarm.shutdown.sh.j2
+    dest: /usr/lib/systemd/system-shutdown/dh2300-wakealarm.sh
+    owner: root
+    group: root
+    mode: "0755"
+
+- name: Deploy the MCU power-on script
+  ansible.builtin.template:
+    src: dh2300-poweron.sh.j2
+    dest: "{{ dh2300_power_poweron_script }}"
+    owner: root
+    group: root
+    mode: "0755"
+
+- name: Deploy the MCU power-on service
+  ansible.builtin.template:
+    src: dh2300-poweron.service.j2
+    dest: /etc/systemd/system/dh2300-poweron.service
+    owner: root
+    group: root
+    mode: "0644"
+  notify: Reload systemd
+
+# This script embeds the NTFY bearer token and the Uptime Kuma push URL (a
+# capability URL): root-only, and no_log so neither lands in the Ansible diff.
+- name: Deploy the backup cycle script
+  ansible.builtin.template:
+    src: dh2300-backup-cycle.sh.j2
+    dest: "{{ dh2300_power_cycle_script }}"
+    owner: root
+    group: root
+    mode: "0700"
+  no_log: true
+  notify: Reload systemd
+
+- name: Deploy the backup cycle service
+  ansible.builtin.template:
+    src: dh2300-backup.service.j2
+    dest: /etc/systemd/system/dh2300-backup.service
+    owner: root
+    group: root
+    mode: "0644"
+  notify: Reload systemd
+
+- name: Deploy the backup cycle timer
+  ansible.builtin.template:
+    src: dh2300-backup.timer.j2
+    dest: /etc/systemd/system/dh2300-backup.timer
+    owner: root
+    group: root
+    mode: "0644"
+  notify: Reload systemd
+
+- name: Flush handlers before enabling units
+  ansible.builtin.meta: flush_handlers
+
+# Persistent=true catches up a run missed while the host was off. On the very
+# first start, "last trigger" is unknown and systemd treats 14:05 today as
+# missed: starting the timer during a play would launch a backup (and then
+# power the host off) in the middle of the deployment. The stamp file's mtime
+# is systemd's last-trigger record; create it with the current time, but never
+# move an existing one.
+- name: Create the systemd timer state directory
+  ansible.builtin.file:
+    path: /var/lib/systemd/timers
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+
+- name: Seed the persistent timer stamp before starting it
+  ansible.builtin.file:
+    path: /var/lib/systemd/timers/stamp-dh2300-backup.timer
+    state: touch
+    owner: root
+    group: root
+    mode: "0644"
+    access_time: preserve
+    modification_time: preserve
+
+- name: Enable and start the RTC wakealarm service
+  ansible.builtin.systemd:
+    name: dh2300-wakealarm.service
+    enabled: true
+    state: started
+
+- name: Enable and start the RTC wakealarm re-arm timer
+  ansible.builtin.systemd:
+    name: dh2300-wakealarm.timer
+    enabled: true
+    state: started
+
+- name: Enable and start the MCU power-on service
+  ansible.builtin.systemd:
+    name: dh2300-poweron.service
+    enabled: true
+    state: started
+
+# Enabled, never started: starting it now would run a backup and power the
+# host off. Type=exec means the boot-bound service does not hold
+# multi-user.target for the duration of the backup.
+- name: Enable the backup cycle at boot
+  ansible.builtin.systemd:
+    name: dh2300-backup.service
+    enabled: true
+
+- name: Enable and start the daily backup timer
+  ansible.builtin.systemd:
+    name: dh2300-backup.timer
+    enabled: true
+    state: started

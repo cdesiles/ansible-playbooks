@@ -1,0 +1,11 @@
+#!/usr/bin/env bash
+#
+# Managed by Ansible (roles/dh2300_power). Do not edit on the host.
+#
+# systemd runs this from /usr/lib/systemd/system-shutdown during the final
+# shutdown phase, after the root filesystem has been remounted read-only.
+# Only sysfs and the script (already read) are touched.
+#
+# --tomorrow, not "next": a poweroff at 14:04 must not compute 14:00 today and
+# leave an alarm in the past.
+exec {{ dh2300_power_wakealarm_script }} --tomorrow

@@ -1,0 +1,15 @@
+[Unit]
+Description=Daily DH2300 backup cycle
+
+[Timer]
+# A host that stays on: run daily. Five minutes after the wake time, the
+# boot-time cycle is already in flight. Persistent=true catches up a 14:05 run
+# missed while the host was off; the 20 h last-success guard makes the boot
+# service and this timer safe to race.
+OnCalendar=*-*-* {{ dh2300_power_rearm_time }}:00
+AccuracySec=1m
+Persistent=true
+Unit=dh2300-backup.service
+
+[Install]
+WantedBy=timers.target

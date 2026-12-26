@@ -1,0 +1,12 @@
+[Unit]
+Description=Re-assert MCU power-on-after-AC-restore mode
+ConditionPathExists={{ dh2300_power_startup_path }}
+After=local-fs.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart={{ dh2300_power_poweron_script }}
+
+[Install]
+WantedBy=multi-user.target

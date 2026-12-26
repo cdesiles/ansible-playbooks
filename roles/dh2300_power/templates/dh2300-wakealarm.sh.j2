@@ -1,0 +1,76 @@
+#!/usr/bin/env bash
+#
+# Managed by Ansible (roles/dh2300_power). Do not edit on the host.
+#
+# Arm the DH2300's one-shot RTC alarm for the next backup window.
+#
+#   dh2300-wakealarm             next {{ dh2300_power_wake_time }} (today if
+#                                still ahead, otherwise tomorrow)
+#   dh2300-wakealarm --tomorrow  always tomorrow's {{ dh2300_power_wake_time }}
+#
+# The alarm is one-shot. It is re-armed at boot, by the daily re-arm timer and
+# by the system-shutdown hook, so a clean poweroff always leaves the next wake
+# scheduled.
+set -euo pipefail
+
+RTC_WAKEALARM="{{ dh2300_power_wakealarm_path }}"
+WAKEUP_CONTROL="{{ dh2300_power_rtc_wakeup_path }}"
+WAKE_TIME="{{ dh2300_power_wake_time }}"
+MODE="${1:-next}"
+
+log() {
+    echo "[dh2300-wakealarm] $*"
+}
+
+usage() {
+    echo "usage: $(basename "$0") [--tomorrow]" >&2
+    exit 2
+}
+
+case "$MODE" in
+    next | --tomorrow) ;;
+    *) usage ;;
+esac
+
+if [[ ! -w "$RTC_WAKEALARM" ]]; then
+    log "ERROR: $RTC_WAKEALARM is missing or not writable"
+    exit 1
+fi
+
+# The RTC must be a wakeup source. The MCU logs "RTC WAKEON ENABLE" when it is;
+# without it the alarm fires but the board stays off.
+if [[ -w "$WAKEUP_CONTROL" ]]; then
+    echo enabled > "$WAKEUP_CONTROL"
+fi
+
+now="$(date +%s)"
+
+# A dead RTC battery leaves the clock at the epoch. Computing "today 14:00"
+# from that and writing it to the alarm arms a wake date in the past, which
+# silently never fires. Refuse loudly instead; the cycle will report the
+# failure and stay on rather than power off without a wake.
+if (( now < 1704067200 )); then
+    log "ERROR: system clock is not set ($(date)); refusing to arm the RTC alarm"
+    exit 1
+fi
+
+today="$(date -d "today $WAKE_TIME" +%s)"
+
+if [[ "$MODE" == "--tomorrow" || "$today" -le "$now" ]]; then
+    target="$(date -d "tomorrow $WAKE_TIME" +%s)"
+else
+    target="$today"
+fi
+
+# One-shot: clear the old alarm before writing the new value. Writing 0 is the
+# documented way to disable an existing alarm on this RTC.
+echo 0 > "$RTC_WAKEALARM"
+echo "$target" > "$RTC_WAKEALARM"
+
+armed="$(cat "$RTC_WAKEALARM" 2>/dev/null || true)"
+if [[ "$armed" != "$target" ]]; then
+    log "ERROR: RTC alarm not armed (wanted $target, read '$armed')"
+    exit 1
+fi
+
+log "RTC alarm armed for $(date -d "@$target" '+%Y-%m-%d %H:%M:%S %Z') (epoch $target)"
