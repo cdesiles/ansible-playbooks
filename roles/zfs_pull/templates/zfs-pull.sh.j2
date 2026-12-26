@@ -1,0 +1,218 @@
+#!/usr/bin/env bash
+#
+# Managed by Ansible (roles/zfs_pull). Do not edit on the host.
+#
+# Pull the latest daily ZFS snapshots from the source host and receive them
+# on the backup target. Resumable receive, source holds and target retention included.
+#
+# The source side (roles/zfs_snapshot) creates <prefix>YYYYMMDD snapshots and
+# delegates send/hold/release/list to the zfsbackup user. This script runs as
+# root because it receives into the local pool.
+set -Eeuo pipefail
+
+ZPOOL="{{ zfs_pull_pool }}"
+POOL_MNT="{{ zfs_pull_pool_mountpoint }}"
+POOL_WAIT_SECONDS={{ zfs_pull_pool_wait_seconds | int }}
+SOURCE_HOST="{{ zfs_pull_source_host }}"
+SOURCE_USER="{{ zfs_pull_source_user }}"
+SSH_KEY="{{ zfs_pull_ssh_key_path }}"
+KNOWN_HOSTS="{{ zfs_pull_ssh_known_hosts }}"
+SNAPSHOT_PREFIX="{{ zfs_pull_snapshot_prefix }}"
+MAX_AGE_HOURS={{ zfs_pull_max_snapshot_age_hours | int }}
+KEEP_TARGET={{ zfs_pull_keep_target_snapshots | int }}
+HOLD_SCRIPT="{{ zfs_pull_source_hold_script }}"
+
+# source|target
+SYNC_DATASETS=(
+{% for item in zfs_pull_sync_datasets %}
+    "{{ item.source }}|{{ item.target }}"
+{% endfor %}
+)
+
+{% raw %}
+SSH=(
+    ssh
+    -i "$SSH_KEY"
+    -o IdentitiesOnly=yes
+    -o BatchMode=yes
+    -o ConnectTimeout=15
+    -o ServerAliveInterval=30
+    -o ServerAliveCountMax=10
+    -o Compression=no
+    -o StrictHostKeyChecking=accept-new
+    -o UserKnownHostsFile="$KNOWN_HOSTS"
+    -T
+    "$SOURCE_USER@$SOURCE_HOST"
+)
+
+log() {
+    echo "[$(date '+%Y-%m-%d %H:%M:%S')] $*"
+}
+
+die() {
+    log "ERROR: $*"
+    exit 1
+}
+
+ensure_pool() {
+    local waited=0 status
+    while (( waited <= POOL_WAIT_SECONDS )); do
+        if zpool list -H -o name "$ZPOOL" >/dev/null 2>&1; then
+            status="$(zpool status -x "$ZPOOL" 2>&1 || true)"
+            if [[ "$status" != *"is healthy"* ]]; then
+                log "ERROR: zpool $ZPOOL is not healthy:"
+                printf '%s\n' "$status"
+                return 1
+            fi
+            # Datasets are mounted for inspection; receive itself does not
+            # require the mount.
+            zfs mount -a 2>/dev/null || true
+            return 0
+        fi
+        zpool import -f "$ZPOOL" 2>/dev/null || true
+        sleep 5
+        waited=$((waited + 5))
+    done
+    log "ERROR: zpool $ZPOOL did not import within ${POOL_WAIT_SECONDS}s"
+    zpool import 2>&1 | head -20 || true
+    return 1
+}
+
+source_snapshots() {
+    local dataset="$1"
+    "${SSH[@]}" "zfs list -H -o name -t snapshot -s creation '$dataset'" \
+        | awk -F@ -v p="$SNAPSHOT_PREFIX" '$2 ~ "^"p { print $2 }'
+}
+
+target_snapshots() {
+    local dataset="$1"
+    zfs list -H -o name -t snapshot -s creation "$dataset" 2>/dev/null \
+        | awk -F@ -v p="$SNAPSHOT_PREFIX" '$2 ~ "^"p { print $2 }'
+}
+
+snapshot_age_seconds() {
+    local dataset="$1" snap="$2" creation created now
+    creation="$("${SSH[@]}" "zfs get -H -o value creation '$dataset@$snap'" 2>/dev/null)" \
+        || return 1
+    [[ -n "$creation" ]] || return 1
+    created="$(LC_ALL=C date -d "$creation" +%s 2>/dev/null)" || return 1
+    now="$(date +%s)"
+    echo $((now - created))
+}
+
+ensure_target() {
+    local target="$1"
+    if ! zfs list -H -o name "$target" >/dev/null 2>&1; then
+        log "creating target dataset $target"
+        zfs create -p "$target"
+    fi
+}
+
+# A send stream carries the source's mountpoint property. Receiving with -u
+# avoids auto-mounting at the source path on the target; reset it to the local
+# backup path afterwards.
+fix_target_mountpoint() {
+    local target="$1" rel mnt
+    rel="${target#"$ZPOOL"/}"
+    mnt="${POOL_MNT%/}/$rel"
+    zfs unmount "$target" 2>/dev/null || true
+    zfs set mountpoint="$mnt" "$target" 2>/dev/null \
+        || log "WARNING: could not set mountpoint $mnt on $target"
+    zfs set canmount=on "$target" 2>/dev/null || true
+    zfs mount "$target" 2>/dev/null || true
+}
+
+sync_one() {
+    local source="$1" target="$2"
+    local -a src tgt
+    local latest common="" s t token quoted_token age
+
+    log "=== $source -> $target ==="
+    ensure_target "$target"
+
+    mapfile -t src < <(source_snapshots "$source")
+    (( ${#src[@]} > 0 )) || die "no ${SNAPSHOT_PREFIX} snapshots on $source"
+    latest="${src[${#src[@]}-1]}"
+
+    age="$(snapshot_age_seconds "$source" "$latest")" \
+        || die "cannot read creation time of $source@$latest"
+    (( age >= 0 )) || age=0
+    (( age <= MAX_AGE_HOURS * 3600 )) || \
+        die "latest $source@$latest is $((age / 3600))h old (> ${MAX_AGE_HOURS}h); is the source timer running?"
+
+    mapfile -t tgt < <(target_snapshots "$target")
+    for s in "${src[@]}"; do
+        for t in "${tgt[@]}"; do
+            if [[ "$s" == "$t" ]]; then
+                common="$s"
+            fi
+        done
+    done
+
+    token="$(zfs get -H -o value receive_resume_token "$target" 2>/dev/null || true)"
+    if [[ "$token" == "-" ]]; then
+        token=""
+    fi
+    if [[ -n "$token" ]]; then
+        log "resuming interrupted receive on $target"
+        quoted_token="$(printf '%q' "$token")"
+        if "${SSH[@]}" "zfs send -t $quoted_token" | zfs receive -s -u -F "$target"; then
+            log "resume complete"
+        else
+            log "resume failed; aborting stale resume state"
+            zfs receive -A "$target" 2>/dev/null || true
+            token=""
+        fi
+    fi
+
+    if [[ -z "$token" ]]; then
+        if [[ -n "$common" && "$common" != "$latest" ]]; then
+            log "incremental: $source@$common .. $source@$latest"
+            "${SSH[@]}" "zfs send -I '$source@$common' '$source@$latest'" \
+                | zfs receive -s -u -F "$target" || return 1
+        elif [[ -z "$common" ]]; then
+            log "full send: $source@$latest"
+            "${SSH[@]}" "zfs send '$source@$latest'" \
+                | zfs receive -s -u -F "$target" || return 1
+        else
+            log "up to date at $latest"
+        fi
+    fi
+
+    fix_target_mountpoint "$target"
+
+    # Hold the newest source snapshot so the source retention cannot prune the
+    # base for the next incremental. The helper releases older zfs-pull holds
+    # on this dataset first.
+    "${SSH[@]}" "$HOLD_SCRIPT '$source' '$latest'" \
+        || die "could not hold $source@$latest on the source"
+
+    mapfile -t tgt < <(target_snapshots "$target")
+    if (( ${#tgt[@]} > KEEP_TARGET )); then
+        local i remove
+        remove=$((${#tgt[@]} - KEEP_TARGET))
+        for ((i = 0; i < remove; i++)); do
+            zfs destroy "$target@${tgt[$i]}" \
+                || log "WARNING: could not destroy $target@${tgt[$i]}"
+        done
+    fi
+
+    log "OK $source -> $target ($latest)"
+}
+
+main() {
+    local pair source target rc=0
+    ensure_pool || exit 1
+
+    for pair in "${SYNC_DATASETS[@]}"; do
+        source="${pair%%|*}"
+        target="${pair#*|}"
+        if ! sync_one "$source" "$target"; then
+            rc=1
+        fi
+    done
+    exit "$rc"
+}
+
+main "$@"
+{% endraw %}

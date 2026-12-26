@@ -1,0 +1,125 @@
+---
+- name: Validate the ZFS sync configuration
+  ansible.builtin.assert:
+    that:
+      - zfs_pull_ssh_private_key is defined
+      - zfs_pull_ssh_private_key | length > 0
+      - zfs_pull_sync_datasets | length > 0
+      - zfs_pull_snapshot_prefix is match('^[A-Za-z0-9_-]+$')
+      - zfs_pull_keep_target_snapshots | int > 0
+      - zfs_pull_max_snapshot_age_hours | int > 0
+    fail_msg: |
+      zfs_pull_ssh_private_key is required (vault), and
+      zfs_pull_sync_datasets must contain at least one source -> target
+      mapping. See roles/zfs_pull/README.md.
+    quiet: true
+
+- name: Validate sync dataset names
+  ansible.builtin.assert:
+    that:
+      - item.source is match('^[A-Za-z0-9_.:/-]+$')
+      - item.target is match('^[A-Za-z0-9_.:/-]+$')
+    fail_msg: >-
+      Dataset '{{ item.source }}' -> '{{ item.target }}' contains characters
+      that are not safe for the sync script.
+    quiet: true
+  loop: "{{ zfs_pull_sync_datasets }}"
+  loop_control:
+    label: "{{ item.source }} -> {{ item.target }}"
+
+- name: Install ZFS sync packages
+  ansible.builtin.package:
+    name: "{{ zfs_pull_packages }}"
+    state: present
+
+- name: Ensure the ZFS module is loaded
+  community.general.modprobe:
+    name: zfs
+    state: present
+
+- name: Read the ZFS module vermagic
+  ansible.builtin.command:
+    cmd: modinfo -F vermagic zfs
+  register: zfs_pull_vermagic
+  changed_when: false
+  failed_when: false
+
+- name: Assert the ZFS module matches the running kernel
+  ansible.builtin.assert:
+    that:
+      - zfs_pull_vermagic.rc == 0
+      - zfs_pull_vermagic.stdout.split()[0] == ansible_facts['kernel']
+    fail_msg: |
+      The zfs module is not installed for the running kernel
+      ({{ ansible_facts['kernel'] }}).
+      Run scripts/ugreen-dh2300-zfs-bootstrap.sh on the appliance first; it builds ZFS
+      against the UGREEN vendor kernel and installs the module.
+      modinfo output: {{ zfs_pull_vermagic.stdout | default('none') }}
+    quiet: true
+
+- name: Cap the ZFS ARC
+  ansible.builtin.copy:
+    dest: /etc/modprobe.d/zfs.conf
+    content: |
+      # Managed by Ansible (roles/zfs_pull).
+      # 3.8 GB RAM: leave room for Debian and the backup process.
+      options zfs zfs_arc_max={{ zfs_pull_arc_max_bytes }}
+    owner: root
+    group: root
+    mode: "0644"
+
+- name: Apply the ARC cap to the running module
+  ansible.builtin.shell: |
+    if [ -w /sys/module/zfs/parameters/zfs_arc_max ]; then
+      echo {{ zfs_pull_arc_max_bytes }} > /sys/module/zfs/parameters/zfs_arc_max
+    fi
+  changed_when: false
+
+- name: Create the root SSH directory
+  ansible.builtin.file:
+    path: /root/.ssh
+    state: directory
+    owner: root
+    group: root
+    mode: "0700"
+
+- name: Deploy the ZFS sync private key
+  ansible.builtin.copy:
+    content: "{{ zfs_pull_ssh_private_key }}"
+    dest: "{{ zfs_pull_ssh_key_path }}"
+    owner: root
+    group: root
+    mode: "0600"
+  no_log: true
+
+- name: Deploy the ZFS sync script
+  ansible.builtin.template:
+    src: zfs-pull.sh.j2
+    dest: "{{ zfs_pull_sync_script }}"
+    owner: root
+    group: root
+    mode: "0700"
+
+- name: Deploy the ZFS sync service
+  ansible.builtin.template:
+    src: zfs-pull.service.j2
+    dest: "/etc/systemd/system/{{ zfs_pull_sync_unit }}"
+    owner: root
+    group: root
+    mode: "0644"
+  notify: Reload systemd
+
+- name: Report an unimported pool (the sync imports it at run time)
+  ansible.builtin.command:
+    cmd: zpool list -H -o name {{ zfs_pull_pool }}
+  register: zfs_pull_pool_state
+  changed_when: false
+  failed_when: false
+
+- name: Warn when the pool is not imported yet
+  ansible.builtin.debug:
+    msg: >-
+      zpool {{ zfs_pull_pool }} is not imported right now. The sync script
+      will import it after the SATA disk spins up; this is expected after a
+      cold boot.
+  when: zfs_pull_pool not in zfs_pull_pool_state.stdout_lines

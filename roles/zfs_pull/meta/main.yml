@@ -1,0 +1,4 @@
+---
+# No meta dependencies: the ZFS module and pool are created by the one-time
+# bootstrap script, outside Ansible.
+dependencies: []

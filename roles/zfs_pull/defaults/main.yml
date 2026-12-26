@@ -1,0 +1,55 @@
+---
+# ZFS backup target (the offsite appliance).
+#
+# The pool and datasets are created by scripts/ugreen-dh2300-zfs-bootstrap.sh,
+# because building OpenZFS against the UGREEN vendor kernel is a one-time
+# manual bootstrap. This role owns everything after that: the SSH key, the
+# send/receive sync, target dataset creation, ARC sizing and the sync unit.
+
+zfs_pull_pool: backup
+zfs_pull_pool_mountpoint: /mnt/backup
+zfs_pull_source_host: 192.168.27.1
+zfs_pull_packages:
+  - openssh-client
+zfs_pull_source_user: zfsbackup
+
+# Dedicated key pair. The private key is deployed here; the public key is
+# installed for zfsbackup on the source host by roles/zfs_snapshot. Generate it once
+# and store both halves in the vault; see README.md.
+zfs_pull_ssh_key_path: /root/.ssh/id_ecdsa_zfs_pull
+zfs_pull_ssh_known_hosts: /root/.ssh/known_hosts_zfs_pull
+zfs_pull_ssh_private_key: ""
+
+# Source snapshots are named <prefix>YYYYMMDD. The sync refuses to run if the
+# newest source snapshot is older than this, so a broken source timer does not
+# silently keep backing up yesterday's data.
+zfs_pull_snapshot_prefix: "daily-"
+zfs_pull_max_snapshot_age_hours: 36
+
+# Keep this many received snapshots per target dataset.
+zfs_pull_keep_target_snapshots: 14
+
+# The first full send can take hours. The cycle's systemctl start --wait is
+# bounded by this.
+zfs_pull_sync_timeout: "6h"
+
+zfs_pull_sync_script: /usr/local/sbin/zfs-pull
+zfs_pull_sync_unit: zfs-pull.service
+# Source-side helper deployed by roles/zfs_snapshot on the source host.
+zfs_pull_source_hold_script: /usr/local/sbin/zfs-hold
+
+# 3.8 GB RAM; leave room for Debian. The cap is written to
+# /etc/modprobe.d/zfs.conf and applied at the next module load.
+zfs_pull_arc_max_bytes: 1073741824
+
+# The disk appears ~25 s after ug_sataio powers the bay. The sync imports the
+# pool itself and waits up to this long.
+zfs_pull_pool_wait_seconds: 180
+
+# Required: source dataset -> target dataset. Source snapshots are created by
+# roles/zfs_snapshot on the source host.
+zfs_pull_sync_datasets: []
+#  - source: source/photos/family
+#    target: backup/source/family-photos
+#  - source: source/photos/raw
+#    target: backup/source/raw-photos

@@ -1,0 +1,17 @@
+[Unit]
+Description=ZFS backup pull
+After=network-online.target wg-quick@{{ dh2300_power_wireguard_interface | default('wg0') }}.service
+Wants=network-online.target wg-quick@{{ dh2300_power_wireguard_interface | default('wg0') }}.service
+
+[Service]
+Type=oneshot
+ExecStart={{ zfs_pull_sync_script }}
+# The first full send can take hours. The power cycle starts this unit with
+# `systemctl start --wait`; if it times out, the cycle follows its normal
+# failure policy instead of staying on forever.
+TimeoutStartSec={{ zfs_pull_sync_timeout }}
+
+Nice=10
+IOSchedulingClass=idle
+
+# No [Install]: dh2300-backup.service starts this unit as part of the cycle.
