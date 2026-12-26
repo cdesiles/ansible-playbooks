@@ -1,0 +1,8 @@
+[Unit]
+Description=Daily ZFS snapshots for the backup target
+
+[Service]
+Type=oneshot
+ExecStart={{ zfs_snapshot_script }}
+Nice=10
+IOSchedulingClass=idle

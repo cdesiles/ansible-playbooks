@@ -1,0 +1,39 @@
+---
+# Source side of the ZFS backup: daily snapshots, retention and the
+# ZFS delegation + SSH access used by the pull side.
+#
+# This role runs on the source host. It does not send anything; the target pulls.
+
+zfs_snapshot_jobs: []
+#  - dataset: source/photos/family
+#    keep: 14
+#  - dataset: source/photos/raw
+#    keep: 14
+
+# 13:45 is before the backup appliance wakes at 14:00.
+zfs_snapshot_schedule: "*-*-* 13:45:00"
+zfs_snapshot_prefix: "daily-"
+
+zfs_snapshot_script: /usr/local/sbin/zfs-snapshot-daily
+zfs_snapshot_service: zfs-snapshot-daily.service
+zfs_snapshot_timer: zfs-snapshot-daily.timer
+
+# Helper executed by the backup user over SSH. It releases older zfs-pull
+# holds on the dataset and holds the newest received snapshot, so retention
+# cannot prune the base for the next incremental.
+zfs_hold_script: /usr/local/sbin/zfs-hold
+zfs_hold_tag: zfs-pull
+
+# Forced command installed on the backup SSH key. It allows only the ZFS
+# list/get/send, hold-helper and stay-booted commands used by the pull side.
+zfs_ssh_wrapper: /usr/local/sbin/zfs-backup-ssh-wrapper
+
+# Root-owned flag file on the source. The restricted key checks its existence
+# with the `stay-booted` command; the appliance stays on after a cycle while
+# it exists. No file content is exposed.
+zfs_backup_stay_flag: /var/lib/zfs-backup/stay-booted
+
+zfs_backup_user: zfsbackup
+zfs_backup_ssh_public_key: ""
+# Only this address may use the backup key. The backup target's WireGuard address.
+zfs_backup_ssh_from: "192.168.27.7"

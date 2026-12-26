@@ -1,0 +1,10 @@
+[Unit]
+Description=Daily ZFS snapshots for the backup target
+
+[Timer]
+OnCalendar={{ zfs_snapshot_schedule }}
+Persistent=true
+Unit={{ zfs_snapshot_service }}
+
+[Install]
+WantedBy=timers.target

@@ -1,0 +1,116 @@
+---
+- name: Validate the snapshot configuration
+  ansible.builtin.assert:
+    that:
+      - zfs_snapshot_jobs | length > 0
+      - zfs_snapshot_prefix is match('^[A-Za-z0-9_-]+$')
+      - zfs_hold_tag is match('^[A-Za-z0-9_-]+$')
+      - zfs_backup_user is match('^[a-z_][a-z0-9_-]*$')
+      - zfs_backup_user != ansible_user
+      - zfs_backup_user != 'root'
+      - zfs_backup_ssh_public_key | length > 0
+    fail_msg: |
+      zfs_snapshot_jobs, zfs_backup_ssh_public_key and safe snapshot/user
+      names are required. zfs_backup_user must be a dedicated account, never
+      ansible_user or root (the role locks its password).
+      See roles/zfs_snapshot/defaults/main.yml.
+    quiet: true
+
+- name: Validate snapshot datasets
+  ansible.builtin.assert:
+    that:
+      - item.dataset is match('^[A-Za-z0-9_.:/-]+$')
+      - item.keep | int > 0
+    fail_msg: >-
+      Snapshot job '{{ item.dataset | default('<unnamed>') }}' is invalid.
+      The dataset must be a ZFS path and keep must be > 0.
+    quiet: true
+  loop: "{{ zfs_snapshot_jobs }}"
+  loop_control:
+    label: "{{ item.dataset | default('<unnamed>') }}"
+
+- name: Create the ZFS backup user
+  ansible.builtin.user:
+    name: "{{ zfs_backup_user }}"
+    shell: /bin/bash
+    create_home: true
+    password: "!"
+    password_lock: true
+    state: present
+
+- name: Ensure the stay-booted flag directory exists
+  ansible.builtin.file:
+    path: "{{ zfs_backup_stay_flag | dirname }}"
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+
+- name: Deploy the forced SSH command wrapper
+  ansible.builtin.template:
+    src: zfs-backup-ssh-wrapper.sh.j2
+    dest: "{{ zfs_ssh_wrapper }}"
+    owner: root
+    group: root
+    mode: "0755"
+
+- name: Install the zfs_pull public key
+  ansible.posix.authorized_key:
+    user: "{{ zfs_backup_user }}"
+    key: "{{ zfs_backup_ssh_public_key }}"
+    key_options: 'command="{{ zfs_ssh_wrapper }}",from="{{ zfs_backup_ssh_from }}",no-agent-forwarding,no-port-forwarding,no-pty,no-user-rc,no-X11-forwarding'
+    state: present
+    manage_dir: true
+
+- name: Delegate send/hold/release/list to the backup user
+  ansible.builtin.command:
+    cmd: >-
+      zfs allow -u {{ zfs_backup_user }}
+      send,hold,release {{ item.dataset }}
+  loop: "{{ zfs_snapshot_jobs }}"
+  loop_control:
+    label: "{{ item.dataset }}"
+  changed_when: false
+
+- name: Deploy the source hold helper
+  ansible.builtin.template:
+    src: zfs-hold.sh.j2
+    dest: "{{ zfs_hold_script }}"
+    owner: root
+    group: root
+    mode: "0755"
+
+- name: Deploy the daily snapshot script
+  ansible.builtin.template:
+    src: zfs-snapshot-daily.sh.j2
+    dest: "{{ zfs_snapshot_script }}"
+    owner: root
+    group: root
+    mode: "0755"
+
+- name: Deploy the daily snapshot service
+  ansible.builtin.template:
+    src: zfs-snapshot-daily.service.j2
+    dest: "/etc/systemd/system/{{ zfs_snapshot_service }}"
+    owner: root
+    group: root
+    mode: "0644"
+  notify: Reload systemd
+
+- name: Deploy the daily snapshot timer
+  ansible.builtin.template:
+    src: zfs-snapshot-daily.timer.j2
+    dest: "/etc/systemd/system/{{ zfs_snapshot_timer }}"
+    owner: root
+    group: root
+    mode: "0644"
+  notify: Reload systemd
+
+- name: Flush handlers before enabling the timer
+  ansible.builtin.meta: flush_handlers
+
+- name: Enable and start the daily snapshot timer
+  ansible.builtin.systemd:
+    name: "{{ zfs_snapshot_timer }}"
+    enabled: true
+    state: started

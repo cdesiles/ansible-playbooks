@@ -1,0 +1,20 @@
+#!/usr/bin/env bash
+#
+# Managed by Ansible (roles/zfs_snapshot). Executed over SSH by the zfsbackup
+# user on the source host. Releases older zfs-pull holds on the dataset and holds
+# the newest snapshot received by the backup target, so retention cannot prune the base
+# for the next incremental.
+set -Eeuo pipefail
+
+dataset="${1:?dataset}"
+snap="${2:?snapshot}"
+tag="{{ zfs_hold_tag }}"
+
+[[ "$dataset" =~ ^[A-Za-z0-9_.:/-]+$ ]] || exit 2
+[[ "$snap" =~ ^[A-Za-z0-9_.:-]+$ ]] || exit 2
+
+while IFS= read -r s; do
+    zfs release "$tag" "$s" 2>/dev/null || true
+done < <(zfs list -H -o name -t snapshot "$dataset")
+
+zfs hold "$tag" "$dataset@$snap"

@@ -1,0 +1,53 @@
+#!/usr/bin/env bash
+#
+# Managed by Ansible (roles/zfs_snapshot). Creates the daily snapshots and
+# prunes old ones, skipping snapshots held by the backup target.
+set -Eeuo pipefail
+
+PREFIX="{{ zfs_snapshot_prefix }}"
+DATASETS=(
+{% for job in zfs_snapshot_jobs %}
+    "{{ job.dataset }} {{ job.keep }}"
+{% endfor %}
+)
+
+{% raw %}
+log() {
+    echo "[$(date '+%Y-%m-%d %H:%M:%S')] $*"
+}
+
+for entry in "${DATASETS[@]}"; do
+    read -r dataset keep <<< "$entry"
+    snap="$dataset@${PREFIX}$(date +%Y%m%d)"
+
+    if zfs list -H -o name -t snapshot "$snap" >/dev/null 2>&1; then
+        log "snapshot $snap already exists"
+    else
+        zfs snapshot "$snap"
+        log "created $snap"
+    fi
+
+    mapfile -t snaps < <(
+        zfs list -H -o name -t snapshot -s creation "$dataset" \
+            | grep "@${PREFIX}" || true
+    )
+    count=${#snaps[@]}
+    if (( count <= keep )); then
+        continue
+    fi
+
+    remove=$((count - keep))
+    for ((i = 0; i < remove; i++)); do
+        s="${snaps[$i]}"
+        if zfs holds -H "$s" 2>/dev/null | grep -q .; then
+            log "keeping held snapshot $s"
+            continue
+        fi
+        if zfs destroy "$s"; then
+            log "destroyed $s"
+        else
+            log "WARNING: could not destroy $s"
+        fi
+    done
+done
+{% endraw %}

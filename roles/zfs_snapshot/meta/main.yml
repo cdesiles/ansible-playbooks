@@ -1,0 +1,4 @@
+---
+# No meta dependencies: the zfs role (pool/datasets) is ordered before this
+# role in the playbook.
+dependencies: []

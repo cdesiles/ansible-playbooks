@@ -1,0 +1,97 @@
+#!/usr/bin/env bash
+#
+# Managed by Ansible (roles/zfs_snapshot). Forced SSH command for zfsbackup.
+# Allows only the ZFS commands used by the backup target's pull.
+set -Eeuo pipefail
+
+HOLD_SCRIPT="{{ zfs_hold_script }}"
+STAY_FLAG="{{ zfs_backup_stay_flag }}"
+ALLOWED_DATASETS=(
+{% for item in zfs_snapshot_jobs %}
+    "{{ item.dataset }}"
+{% endfor %}
+)
+
+dataset_allowed() {
+    local dataset="$1" allowed
+    for allowed in "${ALLOWED_DATASETS[@]}"; do
+        [[ "$dataset" == "$allowed" ]] && return 0
+    done
+    return 1
+}
+
+valid_snap() {
+    [[ "$1" =~ ^[A-Za-z0-9_.:+-]+$ ]]
+}
+
+deny() {
+    printf 'zfs-backup-ssh: command not permitted\n' >&2
+    exit 126
+}
+
+cmd="${SSH_ORIGINAL_COMMAND-}"
+
+# zfs list -H -o name -t snapshot -s creation 'DATASET'
+if [[ "$cmd" =~ ^zfs\ list\ -H\ -o\ name\ -t\ snapshot\ -s\ creation\ \'([A-Za-z0-9_.:/-]+)\'$ ]]; then
+    dataset="${BASH_REMATCH[1]}"
+    dataset_allowed "$dataset" || deny
+    exec zfs list -H -o name -t snapshot -s creation "$dataset"
+fi
+
+# zfs get -H -o value creation 'DATASET@SNAP'
+if [[ "$cmd" =~ ^zfs\ get\ -H\ -o\ value\ creation\ \'([A-Za-z0-9_.:/-]+)@([A-Za-z0-9_.:+-]+)\'$ ]]; then
+    dataset="${BASH_REMATCH[1]}"
+    snap="${BASH_REMATCH[2]}"
+    dataset_allowed "$dataset" || deny
+    valid_snap "$snap" || deny
+    exec zfs get -H -o value creation "$dataset@$snap"
+fi
+
+# zfs send 'DATASET@SNAP'
+if [[ "$cmd" =~ ^zfs\ send\ \'([A-Za-z0-9_.:/-]+)@([A-Za-z0-9_.:+-]+)\'$ ]]; then
+    dataset="${BASH_REMATCH[1]}"
+    snap="${BASH_REMATCH[2]}"
+    dataset_allowed "$dataset" || deny
+    valid_snap "$snap" || deny
+    exec zfs send "$dataset@$snap"
+fi
+
+# zfs send -I 'DATASET@SNAP1' 'DATASET@SNAP2'
+if [[ "$cmd" =~ ^zfs\ send\ -I\ \'([A-Za-z0-9_.:/-]+)@([A-Za-z0-9_.:+-]+)\'\ \'([A-Za-z0-9_.:/-]+)@([A-Za-z0-9_.:+-]+)\'$ ]]; then
+    dataset1="${BASH_REMATCH[1]}"
+    snap1="${BASH_REMATCH[2]}"
+    dataset2="${BASH_REMATCH[3]}"
+    snap2="${BASH_REMATCH[4]}"
+    [[ "$dataset1" == "$dataset2" ]] || deny
+    dataset_allowed "$dataset1" || deny
+    valid_snap "$snap1" || deny
+    valid_snap "$snap2" || deny
+    exec zfs send -I "$dataset1@$snap1" "$dataset2@$snap2"
+fi
+
+# zfs send -t TOKEN
+if [[ "$cmd" =~ ^zfs\ send\ -t\ \'?([A-Za-z0-9+/=._:-]+)\'?$ ]]; then
+    exec zfs send -t "${BASH_REMATCH[1]}"
+fi
+
+# zfs-hold 'DATASET' 'SNAP'
+if [[ "$cmd" == "$HOLD_SCRIPT "* ]]; then
+    rest="${cmd#"$HOLD_SCRIPT "}"
+    if [[ "$rest" =~ ^\'([A-Za-z0-9_.:/-]+)\'\ \'([A-Za-z0-9_.:+-]+)\'$ ]]; then
+        dataset="${BASH_REMATCH[1]}"
+        snap="${BASH_REMATCH[2]}"
+        dataset_allowed "$dataset" || deny
+        valid_snap "$snap" || deny
+        exec "$HOLD_SCRIPT" "$dataset" "$snap"
+    fi
+fi
+
+# stay-booted
+if [[ "$cmd" == "stay-booted" ]]; then
+    if [[ -f "$STAY_FLAG" ]]; then
+        exit 0
+    fi
+    exit 1
+fi
+
+deny
