@@ -95,6 +95,29 @@
   become: false
   become_user: "{{ ansible_user }}"
 
+# A fresh host has no Kuma user until the admin account is created in the web UI,
+# and monitors are owned by a user. Skip provisioning until then instead of failing.
+- name: Check for an active Uptime Kuma user
+  ansible.builtin.command:
+    cmd: >-
+      podman exec uptime-kuma python3 -c
+      "import sqlite3; c = sqlite3.connect('/app/data/kuma.db');
+      raise SystemExit(0 if c.execute('SELECT 1 FROM user WHERE active = 1 LIMIT 1').fetchone() else 1)"
+  register: uptime_kuma_user_check
+  failed_when: false
+  changed_when: false
+  check_mode: false # read-only
+  become: false
+  become_user: "{{ ansible_user }}"
+
+- name: Warn that Uptime Kuma still needs its main user
+  ansible.builtin.debug:
+    msg: >-
+      No active Uptime Kuma user yet (fresh install): skipping monitor and
+      notification provisioning. Create the admin account in the web UI, then
+      re-run this role to apply uptime_kuma_monitors and the ntfy notification.
+  when: uptime_kuma_user_check.rc != 0
+
 # The DB is owned by the container user, so the script runs inside the
 # container; both files sit in the mounted data dir and are excluded from backups.
 - name: Deploy Uptime Kuma provisioning script
@@ -129,6 +152,7 @@
     group: "{{ ansible_user }}"
     mode: "0600"
   no_log: true
+  when: uptime_kuma_user_check.rc == 0
 
 - name: Apply Uptime Kuma monitors and notifications
   ansible.builtin.command:
@@ -140,6 +164,7 @@
   become: false
   become_user: "{{ ansible_user }}"
   notify: Restart uptime-kuma
+  when: uptime_kuma_user_check.rc == 0
 
 - name: Provision TLS certificate for uptime-kuma
   ansible.builtin.include_tasks: "{{ role_path }}/../nginx/tasks/certbot.yml"
