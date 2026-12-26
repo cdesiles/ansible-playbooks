@@ -875,8 +875,11 @@ groups:
             datasourceUid: prometheus
             model:
               editorMode: code
+              # Scheduled automatic installs (moode_update_auto_apply) soak for
+              # days: alert only when the release needs a human.
               expr: >-
                 moode_update_available{job="node"} > 0
+                unless moode_update_auto_apply_scheduled{job="node"} > 0
               instant: false
               intervalMs: 1000
               legendFormat: "{{instance}}"
@@ -912,7 +915,11 @@ groups:
           severity: warning
         annotations:
           summary: "moOde update available on {{ $labels.instance }}"
-          description: "A newer in-series moOde release is published. Apply it from the WebUI or with system-updater.sh, reboot, then re-run the playbook for the host."
+          description: >-
+            A newer in-series moOde release is published and not scheduled for
+            automatic install (auto-apply off, image-only release, or a failed
+            attempt). Apply it from the WebUI or with system-updater.sh, reboot,
+            then re-run the playbook for the host.
 
       - uid: moode_major_update_available
         title: "New moOde major series"
@@ -960,7 +967,10 @@ groups:
           severity: warning
         annotations:
           summary: "New moOde major series for {{ $labels.instance }}"
-          description: "A new moOde major series exists and has no in-place upgrade. Back up the card, flash the new image, restore the configuration, then re-run the playbook."
+          description: >-
+            A new moOde major series exists and has no in-place upgrade. Back
+            up the card, flash the new image, restore the configuration, then
+            re-run the playbook.
 
       - uid: moode_undervoltage
         title: "moOde under-voltage"
