@@ -1,4 +1,15 @@
 # {{ ansible_managed }}
+{% if not (zsh_os_darwin | bool) %}
+# pam_faillock hides lockouts behind "Sorry, try again". Save the real exit
+# status before powerlevel10k's precmd hooks clobber it; report at the prompt.
+autoload -Uz add-zsh-hook
+_pam_faillock_status=0
+_pam_faillock_save_status() {
+  _pam_faillock_status=$?
+  return $_pam_faillock_status
+}
+add-zsh-hook precmd _pam_faillock_save_status
+{% endif %}
 export ZSH_PLUGINS={{ zsh_plugins_path }}
 
 # History configuration
@@ -88,3 +99,51 @@ bindkey '\eOH' beginning-of-line    # Home / Cmd+Left
 bindkey '\eOF' end-of-line          # End / Cmd+Right
 bindkey '\eb'  backward-word        # Opt+Left
 bindkey '\ef'  forward-word         # Opt+Right
+{% if not (zsh_os_darwin | bool) %}
+
+# After a failed command, show pam_faillock state: remaining attempts, or the
+# lockout expiry time. PAM itself only says "Sorry, try again" on Arch.
+_pam_faillock_notice() {
+  (( _pam_faillock_status )) || return 0
+  (( $+commands[faillock] )) || return 0
+  local conf=/etc/security/faillock.conf deny=3 unlock=600 line val
+  if [[ -r $conf ]]; then
+    while IFS= read -r line; do
+      line=${line%%#*}
+      line=${line//[[:space:]]/}
+      if [[ $line == deny=* ]]; then
+        val=${line#deny=}
+        [[ $val == <-> ]] && deny=$val
+      elif [[ $line == unlock_time=* ]]; then
+        val=${line#unlock_time=}
+        [[ $val == <-> ]] && unlock=$val
+      fi
+    done < "$conf"
+  fi
+  local count=0 latest="" ts
+  local -a fields
+  for line in "${(@f)$(faillock --user "$USER" 2>/dev/null)}"; do
+    fields=(${=line})
+    (( $#fields >= 3 )) || continue
+    [[ ${fields[-1]} == V && ${fields[1]} == [0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9] ]] || continue
+    count=$(( count + 1 ))
+    ts="${fields[1]} ${fields[2]}"
+    [[ -z $latest || $ts > $latest ]] && latest=$ts
+  done
+  (( count )) || return 0
+  if (( count < deny )); then
+    print -u2 -- "PAM: $count/$deny failed password attempts for $USER — next failure locks it for $(( unlock / 60 )) min"
+    return 0
+  fi
+  local unlock_epoch now left mins until
+  unlock_epoch=$(date -d "$latest" +%s 2>/dev/null) || return 0
+  now=$(date +%s)
+  unlock_epoch=$(( unlock_epoch + unlock ))
+  left=$(( unlock_epoch - now ))
+  (( left > 0 )) || return 0
+  mins=$(( (left + 59) / 60 ))
+  until=$(date -d "@$unlock_epoch" +%H:%M:%S)
+  print -u2 -- "PAM lockout: $USER locked after $count failed attempts — retry at $until (in ${mins} min). Root can reset: faillock --user $USER --reset"
+}
+add-zsh-hook precmd _pam_faillock_notice
+{% endif %}
