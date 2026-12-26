@@ -37,12 +37,8 @@
     dest: /etc/systemd/system/nfsv4-server.service.d/retry.conf
     content: |
       [Unit]
-      Wants=network-online.target
-      After=network-online.target
-      {% if wireguard_tunnels | default([]) %}
-      Wants={% for t in wireguard_tunnels %}wg-quick@{{ t.interface }}.service{{ ' ' if not loop.last }}{% endfor %}
-      After={% for t in wireguard_tunnels %}wg-quick@{{ t.interface }}.service{{ ' ' if not loop.last }}{% endfor %}
-      {% endif %}
+      Wants=network-online.target{{ (' ' ~ _wg_units) if _wg_units else '' }}
+      After=network-online.target{{ (' ' ~ _wg_units) if _wg_units else '' }}
       StartLimitIntervalSec=0
 
       [Service]
@@ -51,6 +47,10 @@
     owner: root
     group: root
     mode: "0644"
+  vars:
+    _wg_units: >-
+      {{ wireguard_tunnels | default([]) | map(attribute='interface')
+         | map('regex_replace', '^(.*)$', 'wg-quick@\\1.service') | join(' ') }}
   notify: Reload systemd and restart nfs-server
 
 - name: Systemd service for nfs-server is started and enabled
