@@ -1,0 +1,37 @@
+repos:
+  - repo: https://github.com/gitleaks/gitleaks
+    rev: v8.24.3
+    hooks:
+      - id: gitleaks
+
+  - repo: https://github.com/pre-commit/pre-commit-hooks
+    rev: v5.0.0
+    hooks:
+      - id: detect-private-key
+
+  - repo: local
+    hooks:
+      - id: forbid-inventory-paths
+        name: Forbid inventory files
+        entry: Inventory files must never be committed (even force-added)
+        language: fail
+        files: ^(inventory|inventory_data)/
+
+      - id: forbid-vault-blobs
+        name: Forbid Ansible Vault blobs
+        entry: '\$ANSIBLE_VAULT;'
+        language: pygrep
+        types: [text]
+        exclude: '(^|/)README\.md$|^\.pre-commit-config\.yaml$' # placeholder headers in docs and the rule itself
+
+      - id: forbid-vault-ciphertext
+        name: Forbid Ansible Vault ciphertext
+        entry: '^\s*[0-9a-f]{64,}$' # vault payload is long pure-hex lines
+        language: pygrep
+        types: [text]
+
+      - id: forbid-private-patterns
+        name: Forbid private patterns (local denylist)
+        entry: scripts/pre-commit/check-private-patterns.sh
+        language: script
+        types: [text]

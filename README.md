@@ -87,7 +87,7 @@ On Windows, use WSL2 and follow the Debian column.
 
 ## Usage
 
-`make deploy` wraps `ansible-playbook` with `--diff` and `--ask-become-pass` (most tasks need elevated privileges).
+`make deploy` wraps `ansible-playbook` with `--diff`, `--ask-become-pass` (most tasks need elevated privileges) and `--ask-vault-pass` (secrets are vault-encrypted).
 
 ```sh
 make deploy PLAYBOOK=site.yml              # whole playbook
@@ -95,7 +95,7 @@ make deploy PLAYBOOK=site.yml TAG=infra    # one tag
 make deploy PLAYBOOK=site.yml LIMIT=host1  # one host
 ```
 
-Password-protected SSH key: add `ASK_PASS=1`, or unlock it once with `ssh-add ~/.ssh/my_key`. Vault-encrypted vars: `ASK_VAULT_PASS=1`. Dry run: `CHECK=1`. `make deploy` without `PLAYBOOK` prints every flag.
+Password-protected SSH key: add `ASK_PASS=1`, or unlock it once with `ssh-add ~/.ssh/my_key`. No vault-encrypted vars: `ASK_VAULT_PASS=0`. Dry run: `CHECK=1`. `make deploy` without `PLAYBOOK` prints every flag.
 
 ## Bootstrapping a new host
 
