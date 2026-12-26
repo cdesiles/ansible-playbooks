@@ -22,6 +22,37 @@
     mode: "0644"
   notify: Update exportfs
 
+- name: Create nfsv4-server override directory
+  ansible.builtin.file:
+    path: /etc/systemd/system/nfsv4-server.service.d
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+
+# nfsd binds to nfs_bind_addresses (LAN/VPN IPs); at boot they may not exist yet.
+# wg-quick@ starts after network-online.target, so order after the tunnels too.
+- name: Retry nfsv4-server until bind addresses are up
+  ansible.builtin.copy:
+    dest: /etc/systemd/system/nfsv4-server.service.d/retry.conf
+    content: |
+      [Unit]
+      Wants=network-online.target
+      After=network-online.target
+      {% if wireguard_tunnels | default([]) %}
+      Wants={% for t in wireguard_tunnels %}wg-quick@{{ t.interface }}.service{{ ' ' if not loop.last }}{% endfor %}
+      After={% for t in wireguard_tunnels %}wg-quick@{{ t.interface }}.service{{ ' ' if not loop.last }}{% endfor %}
+      {% endif %}
+      StartLimitIntervalSec=0
+
+      [Service]
+      Restart=on-failure
+      RestartSec=10
+    owner: root
+    group: root
+    mode: "0644"
+  notify: Reload systemd and restart nfs-server
+
 - name: Systemd service for nfs-server is started and enabled
   ansible.builtin.systemd:
     name: nfsv4-server
