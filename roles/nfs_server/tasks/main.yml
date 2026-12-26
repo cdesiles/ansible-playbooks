@@ -50,7 +50,8 @@
   vars:
     _wg_units: >-
       {{ wireguard_tunnels | default([]) | map(attribute='interface')
-         | map('regex_replace', '^(.*)$', 'wg-quick@\\1.service') | join(' ') }}
+         | map('regex_replace', '^', 'wg-quick@')
+         | map('regex_replace', '$', '.service') | join(' ') }}
   notify: Reload systemd and restart nfs-server
 
 - name: Systemd service for nfs-server is started and enabled
