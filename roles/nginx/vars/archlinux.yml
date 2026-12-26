@@ -2,8 +2,9 @@
 nginx_user: http
 certbot_timer: certbot-renew.timer
 
-# Prometheus exporter
-nginx_exporter_package: nginx-prometheus-exporter
-nginx_exporter_service: nginx-prometheus-exporter
-nginx_exporter_args_file: /etc/conf.d/nginx-prometheus-exporter
+# Prometheus exporter. Arch renamed it in October 2026: prometheus-nginx-exporter
+# replaces nginx-prometheus-exporter, and conflicts with that name, still in [extra].
+nginx_exporter_package: prometheus-nginx-exporter
+nginx_exporter_service: prometheus-nginx-exporter
+nginx_exporter_args_file: /etc/conf.d/prometheus-nginx-exporter
 nginx_exporter_args_var: NGINX_EXPORTER_ARGS
