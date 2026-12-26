@@ -2,6 +2,8 @@
 
 Installs and configures Nginx as a reverse proxy for web applications with modular vhost management.
 
+Variables: [defaults/main.yml](defaults/main.yml)
+
 ## Features
 
 - Modular vhost configuration via `/etc/nginx/conf.d/`
@@ -96,7 +98,7 @@ nginx_forwarder:
 - **HTTPS passes through encrypted** - backend host handles TLS termination
 - HTTP also uses stream (simpler, but no HTTP features like headers/logging)
 
-**Use case:** Omega (gateway) forwards all traffic to Andromeda (internal server) that handles its own TLS certificates.
+**Use case:** a public gateway forwards all traffic to an internal server that handles its own TLS certificates.
 
 **Important notes:**
 
@@ -143,10 +145,6 @@ ls -la /etc/nginx/conf.d/
 # List stream forwarders
 ls -la /etc/nginx/streams.d/
 ```
-
-## Configuration Variables
-
-See [defaults/main.yml](defaults/main.yml) for all available variables.
 
 ## References
 
