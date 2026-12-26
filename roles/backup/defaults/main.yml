@@ -29,6 +29,12 @@ backup_randomized_delay: 30m
 # Hard cap on a single job run, all destinations included.
 backup_timeout: 4h
 
+# Enable the per-job systemd timers. Set false on a host where another unit owns
+# the schedule (e.g. a boot-time power cycle that starts backup@<job>.service
+# itself). The role then stops and disables any timer left from a previous
+# deployment instead of leaving a second, hidden schedule behind.
+backup_timers_enabled: true
+
 # ---------------------------------------------------------------------------
 # Repositories (destinations)
 # ---------------------------------------------------------------------------
@@ -44,7 +50,7 @@ backup_timeout: 4h
 #   name       (required) identifier referenced by jobs
 #   repository (required) RESTIC_REPOSITORY, verbatim. Any backend restic
 #                         supports works:
-#                           s3:https://s3.fr1.next.ink/lisez-next/omega
+#                           s3:https://s3.fr1.next.ink/lisez-next/host
 #                           sftp:backup@host:/srv/restic-repo
 #                           rest:https://host:8000/
 #                           /local/path                 (absolute = local)

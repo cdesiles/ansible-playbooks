@@ -97,6 +97,16 @@ backup_jobs:
     schedule: "*-*-* 03:00:00"   # OnCalendar; omit to use the global backup_schedule
 ```
 
+### Hosts where something else owns the schedule
+
+Set `backup_timers_enabled: false` when a host must not run on a timer, for
+example a power-cycled appliance whose boot cycle starts
+`backup@<job>.service` itself. The role still deploys the job, repository,
+service template and notification test, but stops and disables any
+`backup@<job>.timer` left over from a previous deployment. Leaving the old
+timer enabled would add a second, invisible schedule — on such a host it could
+power the machine back up for a backup nobody asked for.
+
 Generate the repository password and **store it outside this repository and outside the machine being backed up**:
 
 ```bash
@@ -189,7 +199,7 @@ restic snapshots
 Nothing host-specific is needed. Install restic and point it at the repository:
 
 ```bash
-export RESTIC_REPOSITORY='s3:https://s3.fr1.next.ink/lisez-next/omega'
+export RESTIC_REPOSITORY='s3:https://s3.fr1.next.ink/lisez-next/<host>'
 export RESTIC_PASSWORD='<password>'
 export AWS_ACCESS_KEY_ID='...'
 export AWS_SECRET_ACCESS_KEY='...'

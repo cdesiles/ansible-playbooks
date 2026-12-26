@@ -123,6 +123,20 @@
   loop: "{{ backup_jobs }}"
   loop_control:
     label: "{{ item.name }}"
+  when: backup_timers_enabled | bool
+
+# A host that moved from timer-driven to cycle-driven backups must not keep the
+# old timer running: two schedules means an unattended second run, and on a
+# power-cycled appliance it means the host powers back up for no reason.
+- name: Disable backup timers (schedule owned elsewhere)
+  ansible.builtin.systemd:
+    name: "backup@{{ item.name }}.timer"
+    enabled: false
+    state: stopped
+  loop: "{{ backup_jobs }}"
+  loop_control:
+    label: "{{ item.name }}"
+  when: not backup_timers_enabled | bool
 
 # Failure alerts are the only thing standing between a broken timer and a
 # backup you believe exists. ntfy runs with auth-default-access deny-all, so a
