@@ -43,6 +43,24 @@
     - nginx_forwarder is defined
     - nginx_forwarder | length > 0
 
+# The workers buffer large responses and request bodies there, in subfolders they create.
+# Subfolders left from a run as root (proxy/1, 2, 5…, 2026-11) cut every
+# response that landed in them; nginx only fixes the top folders' owner at start.
+- name: Read nginx's temporary folders from its build options
+  ansible.builtin.command: nginx -V
+  register: nginx_build
+  changed_when: false
+  check_mode: false # read-only
+
+- name: Give nginx's temporary folders, and what they hold, to its workers
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: directory
+    owner: "{{ nginx_user }}"
+    group: "{{ nginx_user }}"
+    recurse: true
+  loop: "{{ nginx_build.stderr | regex_findall('--http-[a-z-]+-temp-path=([^ ]+)') | map('trim') | list }}"
+
 - name: Install Certbot
   ansible.builtin.package:
     name: certbot
